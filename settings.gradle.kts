@@ -14,6 +14,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "FlacRomajiPlayer"
+rootProject.name = "FlacRomajiPlayer-Main"
 
 include(":app")
