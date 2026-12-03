@@ -3,15 +3,17 @@ package com.example.flacromaji.lyrics
 import android.content.Context
 import com.example.flacromaji.model.LyricSegment
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
-import java.util.zip.GZIPInputStream
 
 /**
  * Offline Japanese (Kanji / Hiragana / Katakana) to Hepburn Romaji & Furigana converter
- * backed by the bundled IPADic + Kanwa compressed dictionary (assets/jp_dict.tsv.gz).
+ * backed by the bundled IPADic + Kanwa dictionary (assets/jp_dict.tsv).
  */
 object RomajiConverter {
+
+    internal const val DICT_ASSET_NAME = "jp_dict.tsv"
 
     private data class DictEntry(
         val reading: String,
@@ -110,29 +112,31 @@ object RomajiConverter {
     fun isReady(): Boolean = dict != null
 
     fun ensureLoaded(context: Context) {
+        ensureLoadedFromStream { assetName -> context.assets.open(assetName) }
+    }
+
+    internal fun ensureLoadedFromStream(openAsset: (String) -> InputStream) {
         if (dict != null) return
         synchronized(loadLock) {
             if (dict != null) return
             val map = HashMap<String, DictEntry>(380_000)
             try {
-                context.assets.open("jp_dict.tsv.gz").use { raw ->
-                    GZIPInputStream(raw, 32 * 1024).use { gz ->
-                        BufferedReader(InputStreamReader(gz, StandardCharsets.UTF_8), 32 * 1024).use { reader ->
-                            var line: String?
-                            while (reader.readLine().also { line = it } != null) {
-                                val row = line ?: continue
-                                val t1 = row.indexOf('\t')
-                                if (t1 <= 0) continue
-                                val t2 = row.indexOf('\t', t1 + 1)
-                                if (t2 <= t1) continue
-                                val t3 = row.indexOf('\t', t2 + 1)
-                                if (t3 <= t2) continue
-                                val surf = row.substring(0, t1)
-                                val read = row.substring(t1 + 1, t2)
-                                val cost = row.substring(t2 + 1, t3).toIntOrNull() ?: 6000
-                                val pos = row.substring(t3 + 1)
-                                map[surf] = DictEntry(read, cost, pos)
-                            }
+                openAsset(DICT_ASSET_NAME).use { raw ->
+                    BufferedReader(InputStreamReader(raw, StandardCharsets.UTF_8), 32 * 1024).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val row = line ?: continue
+                            val t1 = row.indexOf('\t')
+                            if (t1 <= 0) continue
+                            val t2 = row.indexOf('\t', t1 + 1)
+                            if (t2 <= t1) continue
+                            val t3 = row.indexOf('\t', t2 + 1)
+                            if (t3 <= t2) continue
+                            val surf = row.substring(0, t1)
+                            val read = row.substring(t1 + 1, t2)
+                            val cost = row.substring(t2 + 1, t3).toIntOrNull() ?: 6000
+                            val pos = row.substring(t3 + 1)
+                            map[surf] = DictEntry(read, cost, pos)
                         }
                     }
                 }
@@ -349,6 +353,14 @@ object RomajiConverter {
 
     fun convertLine(context: Context, line: String): ConvertedLine {
         val stripped = line.trim()
+        if (stripped.isNotEmpty() && hasJapanese(stripped)) {
+            ensureLoaded(context)
+        }
+        return convertLoadedLine(line)
+    }
+
+    internal fun convertLoadedLine(line: String): ConvertedLine {
+        val stripped = line.trim()
         if (stripped.isEmpty()) {
             return ConvertedLine(line, "", "", emptyList(), isJapanese = false)
         }
@@ -362,7 +374,6 @@ object RomajiConverter {
             )
         }
 
-        ensureLoaded(context)
         val dictionary = dict ?: emptyMap()
         val rawTokens = segmentDp(stripped, dictionary)
 
