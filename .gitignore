@@ -3,5 +3,15 @@
 build/
 app/build/
 *.iml
+*.hprof
+.idea/
+.cxx/
+captures/
 local.properties
+.cg/
+.superpowers/
+docs/superpowers/
+release.keystore
+release.properties
 .DS_Store
+Thumbs.db
