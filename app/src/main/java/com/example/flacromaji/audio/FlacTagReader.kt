@@ -56,7 +56,7 @@ object FlacTagReader {
         val info = readStream(context, uri, fileName, fileSizeBytes, extractCoverBytes) ?: return null
         return FlacTrack(
             id = id,
-            uri = uri,
+            uriString = uri.toString(),
             fileName = fileName,
             filePath = filePath,
             title = info.title,

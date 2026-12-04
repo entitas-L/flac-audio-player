@@ -32,7 +32,7 @@ enum class LyricsSource(val label: String) {
 
 data class FlacTrack(
     val id: String,
-    val uri: Uri,
+    val uriString: String,
     val fileName: String,
     val filePath: String = "",
     val title: String,
@@ -53,6 +53,7 @@ data class FlacTrack(
     val coverMime: String = "",
     val embeddedLyrics: String = ""
 ) {
+    val uri: Uri get() = Uri.parse(uriString)
     val hasEmbeddedLyrics: Boolean get() = embeddedLyrics.isNotBlank()
 
     val technicalBadge: String
