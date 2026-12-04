@@ -23,10 +23,6 @@ class PlaybackService : MediaSessionService() {
     companion object {
         const val KEY_AUDIO_SPECS = "audio_specs"
 
-        @Deprecated("Replaced by KEY_AUDIO_SPECS in MediaSession extras")
-        @Volatile
-        var latestAudioSpecs: String = ""
-
         @OptIn(UnstableApi::class)
         internal fun formatAudioSpecs(
             sampleRateHz: Int,
@@ -109,8 +105,6 @@ class PlaybackService : MediaSessionService() {
         } else {
             ""
         }
-        @Suppress("DEPRECATION")
-        latestAudioSpecs = specs
         val extras = Bundle().apply { putString(KEY_AUDIO_SPECS, specs) }
         mediaSession?.setSessionExtras(extras)
     }
