@@ -83,12 +83,17 @@ object EqualizerHelper {
     internal fun attachWithFactory(audioSessionId: Int, createEqualizer: (Int) -> Equalizer) {
         if (audioSessionId <= 0 || audioSessionId == currentSessionId) return
         releaseEffectOnly()
+        var candidate: Equalizer? = null
         try {
             val eq = createEqualizer(audioSessionId)
-            val range = eq.bandLevelRange
-            val minMb = range[0]
-            val maxMb = range[1]
+            candidate = eq
             val count = eq.numberOfBands.toInt()
+            if (count <= 0) {
+                throw IllegalStateException("Equalizer reported $count bands")
+            }
+            val range = eq.bandLevelRange
+            val minMb = minOf(range[0], range[1])
+            val maxMb = maxOf(range[0], range[1])
             if (bandLevelsMb.isEmpty() && activePreset != "Flat") {
                 presetLevelsForBandCount(activePreset, count, minMb, maxMb)
                     .forEachIndexed { idx, level -> bandLevelsMb[idx.toShort()] = level }
@@ -106,6 +111,11 @@ object EqualizerHelper {
             hardwareAvailable = true
         } catch (e: Exception) {
             Log.w(TAG, "Equalizer init failed for session $audioSessionId", e)
+            try {
+                candidate?.release()
+            } catch (releaseEx: Exception) {
+                Log.w(TAG, "Failed releasing unusable equalizer", releaseEx)
+            }
             hardwareAvailable = false
             equalizer = null
             currentSessionId = -1

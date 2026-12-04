@@ -8,13 +8,16 @@ import com.example.flacromaji.model.LyricsData
 import com.example.flacromaji.model.LyricsSource
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 
 object LyricsRepository {
 
@@ -40,11 +43,20 @@ object LyricsRepository {
         data class NetworkError(val message: String) : HttpResult()
     }
 
-    private sealed class LrclibLookup {
+    internal sealed class LrclibLookup {
         data class Found(val text: String) : LrclibLookup()
         data object NotFound : LrclibLookup()
         data class Failed(val userMessage: String) : LrclibLookup()
     }
+
+    sealed interface ImportedLrcReadResult {
+        data class Valid(val text: String) : ImportedLrcReadResult
+        data object TooLarge : ImportedLrcReadResult
+        data object InvalidFormat : ImportedLrcReadResult
+    }
+
+    private val cacheLock = Any()
+    private val cacheWriteGeneration = AtomicLong(0L)
 
     private fun cacheDir(context: Context): File {
         return File(context.filesDir, "lyrics_cache").apply { mkdirs() }
@@ -62,6 +74,31 @@ object LyricsRepository {
     private fun sha1Short(text: String): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(StandardCharsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    fun readAndValidateImportedLrc(
+        input: InputStream,
+        maxBytes: Int = MAX_IMPORTED_LRC_BYTES
+    ): ImportedLrcReadResult {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            total += read
+            if (total > maxBytes) {
+                return ImportedLrcReadResult.TooLarge
+            }
+            out.write(buffer, 0, read)
+        }
+        val normalized = validateImportedLrc(out.toString(StandardCharsets.UTF_8.name()))
+        return if (normalized != null) {
+            ImportedLrcReadResult.Valid(normalized)
+        } else {
+            ImportedLrcReadResult.InvalidFormat
+        }
     }
 
     fun validateImportedLrc(rawText: String): String? {
@@ -149,17 +186,19 @@ object LyricsRepository {
     }
 
     private fun loadCachedLyricsInDir(cacheDir: File, trackId: String): Pair<LyricsSource, String>? {
-        val file = lyricsFile(cacheDir, trackId)
-        if (!file.isFile) return null
-        return try {
-            val obj = JSONObject(file.readText(StandardCharsets.UTF_8))
-            val srcName = obj.optString("source", "")
-            val raw = obj.optString("raw", "")
-            val src = LyricsSource.entries.firstOrNull { it.name == srcName } ?: LyricsSource.MANUAL
-            if (raw.isNotBlank()) src to raw else null
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed parsing cached lyrics for $trackId", e)
-            null
+        return synchronized(cacheLock) {
+            val file = lyricsFile(cacheDir, trackId)
+            if (!file.isFile) return@synchronized null
+            try {
+                val obj = JSONObject(file.readText(StandardCharsets.UTF_8))
+                val srcName = obj.optString("source", "")
+                val raw = obj.optString("raw", "")
+                val src = LyricsSource.entries.firstOrNull { it.name == srcName } ?: LyricsSource.MANUAL
+                if (raw.isNotBlank()) src to raw else null
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed parsing cached lyrics for $trackId", e)
+                null
+            }
         }
     }
 
@@ -173,12 +212,15 @@ object LyricsRepository {
         source: LyricsSource,
         rawText: String
     ) {
-        val obj = JSONObject().apply {
-            put("source", source.name)
-            put("raw", rawText)
+        synchronized(cacheLock) {
+            val obj = JSONObject().apply {
+                put("source", source.name)
+                put("raw", rawText)
+            }
+            writeFileAtomically(lyricsFile(cacheDir, trackId), obj.toString())
+            cacheWriteGeneration.incrementAndGet()
+            pruneLyricsCache(cacheDir)
         }
-        writeFileAtomically(lyricsFile(cacheDir, trackId), obj.toString())
-        pruneLyricsCache(cacheDir)
     }
 
     fun clearCachedLyrics(context: Context, trackId: String) {
@@ -186,10 +228,13 @@ object LyricsRepository {
     }
 
     internal fun clearCachedLyricsInDir(cacheDir: File, trackId: String) {
-        try {
-            lyricsFile(cacheDir, trackId).delete()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed deleting cached lyrics for $trackId", e)
+        synchronized(cacheLock) {
+            try {
+                lyricsFile(cacheDir, trackId).delete()
+                cacheWriteGeneration.incrementAndGet()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed deleting cached lyrics for $trackId", e)
+            }
         }
     }
 
@@ -197,14 +242,16 @@ object LyricsRepository {
         context: Context,
         track: FlacTrack,
         autoFetchOnline: Boolean,
-        translateLang: String
+        translateLang: String,
+        shouldPersist: () -> Boolean = { true }
     ): LyricsData {
         return resolveLyricsInDir(
             cacheDir = cacheDir(context),
             track = track,
             autoFetchOnline = autoFetchOnline,
             translateLang = translateLang,
-            convertLine = { line -> RomajiConverter.convertLine(context, line) }
+            convertLine = { line -> RomajiConverter.convertLine(context, line) },
+            shouldPersist = shouldPersist
         )
     }
 
@@ -213,7 +260,9 @@ object LyricsRepository {
         track: FlacTrack,
         autoFetchOnline: Boolean,
         translateLang: String,
-        convertLine: (String) -> RomajiConverter.ConvertedLine
+        convertLine: (String) -> RomajiConverter.ConvertedLine,
+        fetchOnline: (FlacTrack) -> LrclibLookup = ::fetchFromLrclib,
+        shouldPersist: () -> Boolean = { true }
     ): LyricsData {
         val cached = loadCachedLyricsInDir(cacheDir, track.id)
         val embedded = track.embeddedLyrics.trim()
@@ -256,11 +305,25 @@ object LyricsRepository {
         }
 
         if (chosenRaw.isEmpty() && autoFetchOnline) {
-            val lookup = fetchFromLrclib(track)
+            val lookup = fetchOnline(track)
             if (lookup is LrclibLookup.Found) {
-                chosenSource = LyricsSource.LRCLIB
-                chosenRaw = lookup.text
-                saveCachedLyricsInDir(cacheDir, track.id, LyricsSource.LRCLIB, lookup.text)
+                val resolvedAfterNetwork = synchronized(cacheLock) {
+                    val newer = loadCachedLyricsInDir(cacheDir, track.id)
+                    when {
+                        newer != null && (newer.first == LyricsSource.MANUAL || newer.first == LyricsSource.SIDECAR_LRC) -> {
+                            newer.first to newer.second
+                        }
+                        !shouldPersist() -> null
+                        else -> {
+                            saveCachedLyricsInDir(cacheDir, track.id, LyricsSource.LRCLIB, lookup.text)
+                            LyricsSource.LRCLIB to lookup.text
+                        }
+                    }
+                }
+                if (resolvedAfterNetwork != null) {
+                    chosenSource = resolvedAfterNetwork.first
+                    chosenRaw = resolvedAfterNetwork.second
+                }
             }
         }
 
@@ -271,26 +334,92 @@ object LyricsRepository {
         return buildLyricsDataInDir(cacheDir, track.id, chosenSource, chosenRaw, translateLang, convertLine)
     }
 
-    fun forceFetchOnline(context: Context, track: FlacTrack, translateLang: String): FetchResult {
-        return when (val lookup = fetchFromLrclib(track)) {
+    fun forceFetchOnline(
+        context: Context,
+        track: FlacTrack,
+        translateLang: String,
+        shouldPersist: () -> Boolean = { true }
+    ): FetchResult {
+        return forceFetchOnlineInDir(
+            cacheDir = cacheDir(context),
+            track = track,
+            translateLang = translateLang,
+            convertLine = { line -> RomajiConverter.convertLine(context, line) },
+            shouldPersist = shouldPersist
+        )
+    }
+
+    internal fun forceFetchOnlineInDir(
+        cacheDir: File,
+        track: FlacTrack,
+        translateLang: String,
+        convertLine: (String) -> RomajiConverter.ConvertedLine,
+        fetchOnline: (FlacTrack) -> LrclibLookup = ::fetchFromLrclib,
+        shouldPersist: () -> Boolean = { true }
+    ): FetchResult {
+        val startGen = synchronized(cacheLock) { cacheWriteGeneration.get() }
+        return when (val lookup = fetchOnline(track)) {
             is LrclibLookup.Found -> {
-                saveCachedLyrics(context, track.id, LyricsSource.LRCLIB, lookup.text)
-                FetchResult(
-                    found = true,
-                    data = buildLyricsData(context, track.id, LyricsSource.LRCLIB, lookup.text, translateLang)
-                )
+                val committed = synchronized(cacheLock) {
+                    val currentGen = cacheWriteGeneration.get()
+                    val latest = loadCachedLyricsInDir(cacheDir, track.id)
+                    when {
+                        currentGen != startGen -> latest?.let { it.first to it.second }
+                        !shouldPersist() -> null
+                        else -> {
+                            saveCachedLyricsInDir(cacheDir, track.id, LyricsSource.LRCLIB, lookup.text)
+                            LyricsSource.LRCLIB to lookup.text
+                        }
+                    }
+                }
+                if (committed == null) {
+                    FetchResult(
+                        found = false,
+                        data = resolveLyricsInDir(
+                            cacheDir = cacheDir,
+                            track = track,
+                            autoFetchOnline = false,
+                            translateLang = translateLang,
+                            convertLine = convertLine
+                        )
+                    )
+                } else {
+                    FetchResult(
+                        found = committed.first == LyricsSource.LRCLIB,
+                        data = buildLyricsDataInDir(
+                            cacheDir = cacheDir,
+                            trackId = track.id,
+                            source = committed.first,
+                            rawText = committed.second,
+                            translateLang = translateLang,
+                            convertLine = convertLine
+                        )
+                    )
+                }
             }
             is LrclibLookup.NotFound -> {
                 FetchResult(
                     found = false,
-                    data = resolveLyrics(context, track, autoFetchOnline = false, translateLang = translateLang),
+                    data = resolveLyricsInDir(
+                        cacheDir = cacheDir,
+                        track = track,
+                        autoFetchOnline = false,
+                        translateLang = translateLang,
+                        convertLine = convertLine
+                    ),
                     errorMessage = "Lirik tidak ditemukan di LRCLIB."
                 )
             }
             is LrclibLookup.Failed -> {
                 FetchResult(
                     found = false,
-                    data = resolveLyrics(context, track, autoFetchOnline = false, translateLang = translateLang),
+                    data = resolveLyricsInDir(
+                        cacheDir = cacheDir,
+                        track = track,
+                        autoFetchOnline = false,
+                        translateLang = translateLang,
+                        convertLine = convertLine
+                    ),
                     errorMessage = lookup.userMessage
                 )
             }
@@ -379,14 +508,16 @@ object LyricsRepository {
         lang: String,
         rawText: String
     ): List<String>? {
-        val file = translationFile(cacheDir, trackId, lang, rawText)
-        if (!file.isFile) return null
-        return try {
-            val arr = JSONArray(file.readText(StandardCharsets.UTF_8))
-            (0 until arr.length()).map { arr.optString(it, "") }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed parsing cached translation for $trackId ($lang)", e)
-            null
+        return synchronized(cacheLock) {
+            val file = translationFile(cacheDir, trackId, lang, rawText)
+            if (!file.isFile) return@synchronized null
+            try {
+                val arr = JSONArray(file.readText(StandardCharsets.UTF_8))
+                (0 until arr.length()).map { arr.optString(it, "") }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed parsing cached translation for $trackId ($lang)", e)
+                null
+            }
         }
     }
 
@@ -397,19 +528,22 @@ object LyricsRepository {
         rawText: String,
         items: List<String>
     ) {
-        val arr = JSONArray()
-        items.forEach { arr.put(it) }
-        writeFileAtomically(translationFile(cacheDir, trackId, lang, rawText), arr.toString())
-        pruneLyricsCache(cacheDir)
+        synchronized(cacheLock) {
+            val arr = JSONArray()
+            items.forEach { arr.put(it) }
+            writeFileAtomically(translationFile(cacheDir, trackId, lang, rawText), arr.toString())
+            pruneLyricsCache(cacheDir)
+        }
     }
 
     private fun writeFileAtomically(target: File, content: String) {
-        val parent = target.parentFile
-        if (parent != null && !parent.exists()) {
+        val parent = target.parentFile ?: File(".")
+        if (!parent.exists()) {
             parent.mkdirs()
         }
-        val tmp = File(parent ?: File("."), "${target.name}.tmp")
+        var tmp: File? = null
         try {
+            tmp = File.createTempFile("${target.name}.", ".tmp", parent)
             tmp.writeText(content, StandardCharsets.UTF_8)
             if (!tmp.renameTo(target)) {
                 target.writeText(content, StandardCharsets.UTF_8)
@@ -417,7 +551,7 @@ object LyricsRepository {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed writing cache file ${target.name}", e)
-            tmp.delete()
+            tmp?.delete()
         }
     }
 
@@ -426,26 +560,28 @@ object LyricsRepository {
         maxFiles: Int = DEFAULT_MAX_CACHE_FILES,
         maxBytes: Long = DEFAULT_MAX_CACHE_BYTES
     ) {
-        if (!dir.isDirectory) return
-        val files = dir.listFiles { file ->
-            file.isFile && !file.name.endsWith(".tmp")
-        }?.toList() ?: return
+        synchronized(cacheLock) {
+            if (!dir.isDirectory) return
+            val files = dir.listFiles { file ->
+                file.isFile && !file.name.endsWith(".tmp")
+            }?.toList() ?: return
 
-        if (files.size <= maxFiles && files.sumOf { it.length() } <= maxBytes) return
+            if (files.size <= maxFiles && files.sumOf { it.length() } <= maxBytes) return
 
-        var totalFiles = files.size
-        var totalBytes = files.sumOf { it.length() }
+            var totalFiles = files.size
+            var totalBytes = files.sumOf { it.length() }
 
-        val evictable = files
-            .filterNot { isProtectedLyricsFile(it) }
-            .sortedBy { it.lastModified() }
+            val evictable = files
+                .filterNot { isProtectedLyricsFile(it) }
+                .sortedBy { it.lastModified() }
 
-        for (file in evictable) {
-            if (totalFiles <= maxFiles && totalBytes <= maxBytes) break
-            val size = file.length()
-            if (file.delete()) {
-                totalFiles--
-                totalBytes -= size
+            for (file in evictable) {
+                if (totalFiles <= maxFiles && totalBytes <= maxBytes) break
+                val size = file.length()
+                if (file.delete()) {
+                    totalFiles--
+                    totalBytes -= size
+                }
             }
         }
     }

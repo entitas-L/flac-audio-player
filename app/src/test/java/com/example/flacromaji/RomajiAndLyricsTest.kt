@@ -16,7 +16,12 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class RomajiAndLyricsTest {
 
@@ -155,5 +160,146 @@ class RomajiAndLyricsTest {
         assertFalse("Oldest LRCLIB should be evicted", lrclibOld.isFile)
         assertFalse("Oldest translation should be evicted", translationOld.isFile)
         assertTrue("Newest LRCLIB should remain within maxFiles=3", lrclibNew.isFile)
+    }
+
+    @Test
+    fun resolveLyrics_andForceFetch_doNotOverwriteImportedSidecarWrittenDuringInFlightFetch() {
+        val cacheDir = tempFolder.newFolder("race_cache")
+        val track = sampleTrack(id = "ms_91", embeddedLyrics = "")
+        val store = RomajiConverter.DictionaryStore()
+        val converter: (String) -> RomajiConverter.ConvertedLine = { store.convertLoadedLine(it) }
+        val pool = Executors.newSingleThreadExecutor()
+
+        try {
+            val fetchStarted = CountDownLatch(1)
+            val releaseFetch = CountDownLatch(1)
+
+            val future = pool.submit<com.example.flacromaji.model.LyricsData> {
+                LyricsRepository.resolveLyricsInDir(
+                    cacheDir = cacheDir,
+                    track = track,
+                    autoFetchOnline = true,
+                    translateLang = "",
+                    convertLine = converter,
+                    fetchOnline = {
+                        fetchStarted.countDown()
+                        releaseFetch.await(5, TimeUnit.SECONDS)
+                        LyricsRepository.LrclibLookup.Found("[00:01.00] Stale LRCLIB Result")
+                    }
+                )
+            }
+
+            assertTrue(fetchStarted.await(5, TimeUnit.SECONDS))
+            // User imports .lrc while LRCLIB HTTP call is still blocking
+            LyricsRepository.saveCachedLyricsInDir(
+                cacheDir = cacheDir,
+                trackId = track.id,
+                source = LyricsSource.SIDECAR_LRC,
+                rawText = "[00:02.00] User Imported LRC"
+            )
+            releaseFetch.countDown()
+
+            val resolved = future.get(5, TimeUnit.SECONDS)
+            assertEquals(LyricsSource.SIDECAR_LRC, resolved.source)
+            assertEquals("User Imported LRC", resolved.lines.first().original)
+
+            // Subsequent load without network must still return SIDECAR_LRC
+            val reloaded = LyricsRepository.resolveLyricsInDir(
+                cacheDir = cacheDir,
+                track = track,
+                autoFetchOnline = false,
+                translateLang = "",
+                convertLine = converter
+            )
+            assertEquals(LyricsSource.SIDECAR_LRC, reloaded.source)
+            assertEquals("User Imported LRC", reloaded.lines.first().original)
+
+            // Cancelled auto-fetch when cache is empty must not persist LRCLIB on disk
+            val emptyTrack = sampleTrack(id = "ms_92", embeddedLyrics = "")
+            val cancelled = LyricsRepository.resolveLyricsInDir(
+                cacheDir = cacheDir,
+                track = emptyTrack,
+                autoFetchOnline = true,
+                translateLang = "",
+                convertLine = converter,
+                fetchOnline = { LyricsRepository.LrclibLookup.Found("[00:01.00] Cancelled Online") },
+                shouldPersist = { false }
+            )
+            assertEquals(LyricsSource.NONE, cancelled.source)
+            assertFalse(File(cacheDir, "${emptyTrack.id}_lyrics.json").exists())
+
+            // forceFetchOnlineInDir must also respect user write that arrived mid-request
+            val forceStarted = CountDownLatch(1)
+            val releaseForce = CountDownLatch(1)
+            val forceFuture = pool.submit<LyricsRepository.FetchResult> {
+                LyricsRepository.forceFetchOnlineInDir(
+                    cacheDir = cacheDir,
+                    track = emptyTrack,
+                    translateLang = "",
+                    convertLine = converter,
+                    fetchOnline = {
+                        forceStarted.countDown()
+                        releaseForce.await(5, TimeUnit.SECONDS)
+                        LyricsRepository.LrclibLookup.Found("[00:01.00] Late Force Online")
+                    }
+                )
+            }
+            assertTrue(forceStarted.await(5, TimeUnit.SECONDS))
+            LyricsRepository.saveCachedLyricsInDir(
+                cacheDir = cacheDir,
+                trackId = emptyTrack.id,
+                source = LyricsSource.MANUAL,
+                rawText = "[00:03.00] Manual Override"
+            )
+            releaseForce.countDown()
+
+            val forceResult = forceFuture.get(5, TimeUnit.SECONDS)
+            assertFalse(forceResult.found)
+            assertEquals(LyricsSource.MANUAL, forceResult.data.source)
+            assertEquals("Manual Override", forceResult.data.lines.first().original)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun readAndValidateImportedLrc_stopsReadingStreamBeyondLimitWithoutReadingEntireFile() {
+        val totalStreamBytes = 5 * 1024 * 1024 // 5 MB pseudo-binary file
+        val bytesRead = AtomicInteger(0)
+        val guardStream = object : InputStream() {
+            override fun read(): Int {
+                val b = ByteArray(1)
+                val n = read(b, 0, 1)
+                return if (n < 0) -1 else (b[0].toInt() and 0xFF)
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val current = bytesRead.get()
+                if (current >= totalStreamBytes) return -1
+                if (current > 600 * 1024) {
+                    throw AssertionError("Stream reader consumed too many bytes without aborting: $current")
+                }
+                val chunk = minOf(len, totalStreamBytes - current)
+                java.util.Arrays.fill(b, off, off + chunk, 'a'.code.toByte())
+                bytesRead.addAndGet(chunk)
+                return chunk
+            }
+        }
+
+        val largeResult = LyricsRepository.readAndValidateImportedLrc(guardStream)
+        assertEquals(LyricsRepository.ImportedLrcReadResult.TooLarge, largeResult)
+        assertTrue("Expected bounded read <= 540 KB, got ${bytesRead.get()}", bytesRead.get() <= 540 * 1024)
+
+        val validBytes = "[00:10.00] 桜\r\n".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            LyricsRepository.ImportedLrcReadResult.Valid("[00:10.00] 桜"),
+            LyricsRepository.readAndValidateImportedLrc(ByteArrayInputStream(validBytes))
+        )
+
+        val binaryBytes = byteArrayOf(0x41, 0x00, 0x42)
+        assertEquals(
+            LyricsRepository.ImportedLrcReadResult.InvalidFormat,
+            LyricsRepository.readAndValidateImportedLrc(ByteArrayInputStream(binaryBytes))
+        )
     }
 }

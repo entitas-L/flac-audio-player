@@ -27,6 +27,7 @@ import com.example.flacromaji.data.FlacLibraryScanner
 import com.example.flacromaji.lyrics.LyricsRepository
 import com.example.flacromaji.lyrics.RomajiConverter
 import com.example.flacromaji.model.AppTab
+import com.example.flacromaji.model.EqBandState
 import com.example.flacromaji.model.FlacTrack
 import com.example.flacromaji.model.LibraryFilter
 import com.example.flacromaji.model.LyricLine
@@ -46,7 +47,99 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.nio.charset.StandardCharsets
+
+internal data class PendingPlay(
+    val track: FlacTrack,
+    val autoPlay: Boolean
+)
+
+internal class PendingArtwork(
+    val trackId: String,
+    val jpegBytes: ByteArray
+)
+
+/**
+ * Coordinates cold-start play/artwork races and controller state synchronization
+ * independently of Android Binder / MediaController instances.
+ */
+internal class PlaybackSessionCoordinator {
+    private var pendingPlay: PendingPlay? = null
+    private var pendingArtwork: PendingArtwork? = null
+
+    fun onTrackSelected(trackId: String) {
+        if (pendingArtwork?.trackId != trackId) {
+            pendingArtwork = null
+        }
+    }
+
+    fun requestPlay(track: FlacTrack, autoPlay: Boolean, controllerConnected: Boolean): Boolean {
+        if (!controllerConnected) {
+            pendingPlay = PendingPlay(track, autoPlay)
+            return false
+        }
+        pendingPlay = null
+        return true
+    }
+
+    fun takePendingPlay(): PendingPlay? {
+        val queued = pendingPlay
+        pendingPlay = null
+        return queued
+    }
+
+    fun handleEncodedArtwork(
+        activeTrackId: String?,
+        trackId: String,
+        artBytes: ByteArray?,
+        controllerConnected: Boolean
+    ): ByteArray? {
+        if (activeTrackId != trackId || artBytes == null || artBytes.isEmpty()) {
+            return null
+        }
+        if (!controllerConnected) {
+            pendingArtwork = PendingArtwork(trackId, artBytes)
+            return null
+        }
+        if (pendingArtwork?.trackId == trackId) {
+            pendingArtwork = null
+        }
+        return artBytes
+    }
+
+    fun consumePendingArtworkForStart(trackId: String): ByteArray? {
+        val match = pendingArtwork?.takeIf { it.trackId == trackId }?.jpegBytes
+        pendingArtwork = null
+        return match
+    }
+
+    fun syncEqualizerSnapshot(
+        state: PlayerUiState,
+        available: Boolean,
+        enabled: Boolean,
+        preset: String,
+        bands: List<EqBandState>
+    ): PlayerUiState {
+        return state.copy(
+            eqAvailable = available,
+            eqEnabled = enabled,
+            eqPreset = preset,
+            eqBands = bands
+        )
+    }
+
+    fun resolveAudioBadge(
+        track: FlacTrack,
+        connectedMediaId: String?,
+        sessionSpecs: String?,
+        resetPosition: Boolean
+    ): String {
+        return if (!resetPosition && connectedMediaId == track.id && !sessionSpecs.isNullOrBlank()) {
+            sessionSpecs
+        } else {
+            track.technicalBadge
+        }
+    }
+}
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -109,10 +202,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private data class PendingPlay(
-        val track: FlacTrack,
-        val autoPlay: Boolean
-    )
+    private val sessionCoordinator = PlaybackSessionCoordinator()
 
     private val prefs = application.getSharedPreferences("flac_romaji_prefs", Context.MODE_PRIVATE).also {
         EqualizerHelper.init(application)
@@ -135,7 +225,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
-    private var pendingPlay: PendingPlay? = null
     private var tickerJob: Job? = null
     private var lyricsJob: Job? = null
     private var artworkJob: Job? = null
@@ -200,14 +289,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (playbackState == Player.STATE_READY) {
                 val pos = ctrl.currentPosition.coerceAtLeast(0L)
                 _uiState.update { state ->
-                    state.copy(
-                        positionMs = pos,
-                        durationMs = ctrl.duration.takeIf { it > 0L } ?: state.currentTrack?.durationMs ?: 0L,
-                        activeLyricIndex = findActiveLyricIndex(state.lyrics.lines, pos),
-                        eqAvailable = EqualizerHelper.isAvailable(),
-                        eqEnabled = EqualizerHelper.isEnabled(),
-                        eqPreset = EqualizerHelper.currentPreset(),
-                        eqBands = EqualizerHelper.getBands()
+                    sessionCoordinator.syncEqualizerSnapshot(
+                        state = state.copy(
+                            positionMs = pos,
+                            durationMs = ctrl.duration.takeIf { it > 0L } ?: state.currentTrack?.durationMs ?: 0L,
+                            activeLyricIndex = findActiveLyricIndex(state.lyrics.lines, pos)
+                        ),
+                        available = EqualizerHelper.isAvailable(),
+                        enabled = EqualizerHelper.isEnabled(),
+                        preset = EqualizerHelper.currentPreset(),
+                        bands = EqualizerHelper.getBands()
                     )
                 }
             } else if (playbackState == Player.STATE_ENDED) {
@@ -240,8 +331,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 mediaController = ctrl
                 ctrl.addListener(playerListener)
                 val extrasSpecs = ctrl.sessionExtras.getString(PlaybackService.KEY_AUDIO_SPECS).orEmpty()
-                val queued = pendingPlay
-                pendingPlay = null
+                syncEqualizerUiState()
+                val queued = sessionCoordinator.takePendingPlay()
                 if (queued != null) {
                     startPlaybackOnController(ctrl, queued.track, queued.autoPlay)
                 } else if (ctrl.mediaItemCount > 0) {
@@ -262,18 +353,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val activeId = ctrl.currentMediaItem?.mediaId
         val track = activeId?.let { findTrackById(it) }
         _uiState.update { state ->
-            state.copy(
-                currentTrack = track ?: state.currentTrack,
-                isPlaying = ctrl.isPlaying,
-                shuffle = ctrl.shuffleModeEnabled,
-                repeatMode = fromPlayerRepeatMode(ctrl.repeatMode),
-                positionMs = pos,
-                durationMs = dur.takeIf { it > 0L } ?: track?.durationMs ?: state.durationMs,
-                decodedAudioBadge = extrasSpecs.ifEmpty { track?.technicalBadge ?: state.decodedAudioBadge },
-                eqAvailable = EqualizerHelper.isAvailable(),
-                eqEnabled = EqualizerHelper.isEnabled(),
-                eqPreset = EqualizerHelper.currentPreset(),
-                eqBands = EqualizerHelper.getBands()
+            sessionCoordinator.syncEqualizerSnapshot(
+                state = state.copy(
+                    currentTrack = track ?: state.currentTrack,
+                    isPlaying = ctrl.isPlaying,
+                    shuffle = ctrl.shuffleModeEnabled,
+                    repeatMode = fromPlayerRepeatMode(ctrl.repeatMode),
+                    positionMs = pos,
+                    durationMs = dur.takeIf { it > 0L } ?: track?.durationMs ?: state.durationMs,
+                    decodedAudioBadge = extrasSpecs.ifEmpty { track?.technicalBadge ?: state.decodedAudioBadge }
+                ),
+                available = EqualizerHelper.isAvailable(),
+                enabled = EqualizerHelper.isEnabled(),
+                preset = EqualizerHelper.currentPreset(),
+                bands = EqualizerHelper.getBands()
             )
         }
         if (track != null) {
@@ -402,25 +495,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playTrack(track: FlacTrack) {
         onActiveTrackChanged(track, resetPosition = true)
         val ctrl = mediaController
-        if (ctrl == null) {
-            pendingPlay = PendingPlay(track, autoPlay = true)
+        if (!sessionCoordinator.requestPlay(track, autoPlay = true, controllerConnected = ctrl != null) || ctrl == null) {
             return
         }
-        pendingPlay = null
         startPlaybackOnController(ctrl, track, autoPlay = true)
     }
 
+    @OptIn(UnstableApi::class)
     private fun onActiveTrackChanged(track: FlacTrack, resetPosition: Boolean = false) {
+        sessionCoordinator.onTrackSelected(track.id)
         val ctrl = mediaController
         val pos = if (resetPosition) 0L else (ctrl?.currentPosition?.coerceAtLeast(0L) ?: 0L)
         val dur = if (resetPosition) track.durationMs else (ctrl?.duration?.takeIf { it > 0L } ?: track.durationMs)
+        val badge = sessionCoordinator.resolveAudioBadge(
+            track = track,
+            connectedMediaId = ctrl?.currentMediaItem?.mediaId,
+            sessionSpecs = ctrl?.sessionExtras?.getString(PlaybackService.KEY_AUDIO_SPECS),
+            resetPosition = resetPosition
+        )
         _uiState.update {
             it.copy(
                 currentTrack = track,
                 coverBitmap = null,
                 positionMs = pos,
                 durationMs = dur,
-                decodedAudioBadge = track.technicalBadge,
+                decodedAudioBadge = badge,
                 activeLyricIndex = -1
             )
         }
@@ -429,9 +528,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startPlaybackOnController(ctrl: MediaController, track: FlacTrack, autoPlay: Boolean) {
+        val initialArt = sessionCoordinator.consumePendingArtworkForStart(track.id)
         val pool = filteredTracks().ifEmpty { _uiState.value.tracks }
         val (queue, startIndex) = buildQueueSlice(pool, track)
-        val items = queue.map { buildMediaItem(it, artworkBytes = null) }
+        val items = queue.map { item ->
+            val art = if (item.id == track.id) initialArt else null
+            buildMediaItem(item, artworkBytes = art)
+        }
         ctrl.setMediaItems(items, startIndex, 0L)
         ctrl.shuffleModeEnabled = _uiState.value.shuffle
         ctrl.repeatMode = toPlayerRepeatMode(_uiState.value.repeatMode)
@@ -484,13 +587,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (_uiState.value.currentTrack?.id != track.id) return@launch
 
-            val ctrl = mediaController ?: return@launch
-            if (artBytes != null && artBytes.isNotEmpty()) {
+            val ctrl = mediaController
+            val readyBytes = sessionCoordinator.handleEncodedArtwork(
+                activeTrackId = _uiState.value.currentTrack?.id,
+                trackId = track.id,
+                artBytes = artBytes,
+                controllerConnected = ctrl != null
+            ) ?: return@launch
+
+            if (ctrl != null) {
                 val targetIndex = (0 until ctrl.mediaItemCount).firstOrNull { idx ->
                     ctrl.getMediaItemAt(idx).mediaId == track.id
                 }
                 if (targetIndex != null) {
-                    ctrl.replaceMediaItem(targetIndex, buildMediaItem(track, artBytes))
+                    ctrl.replaceMediaItem(targetIndex, buildMediaItem(track, readyBytes))
                 }
             }
         }
@@ -699,10 +809,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     context = getApplication(),
                     track = track,
                     autoFetchOnline = shouldAutoFetch,
-                    translateLang = state.translateLang
+                    translateLang = state.translateLang,
+                    shouldPersist = { isActive }
                 )
             }
-            if (_uiState.value.currentTrack?.id == track.id) {
+            if (_uiState.value.currentTrack?.id == track.id && isActive) {
                 val active = findActiveLyricIndex(data.lines, _uiState.value.positionMs)
                 _uiState.update {
                     it.copy(
@@ -727,10 +838,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 LyricsRepository.forceFetchOnline(
                     context = getApplication(),
                     track = track,
-                    translateLang = _uiState.value.translateLang
+                    translateLang = _uiState.value.translateLang,
+                    shouldPersist = { isActive }
                 )
             }
-            if (_uiState.value.currentTrack?.id == track.id) {
+            if (_uiState.value.currentTrack?.id == track.id && isActive) {
                 val active = findActiveLyricIndex(result.data.lines, _uiState.value.positionMs)
                 val banner = if (result.found) {
                     resolveBanner(result.data) ?: "Lirik ditemukan & dikonversi ke Romaji!"
@@ -796,35 +908,49 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         lyricsJob = viewModelScope.launch {
             _uiState.update { it.copy(lyricsLoading = true) }
             val app = getApplication<Application>()
-            val rawText = withContext(Dispatchers.IO) {
+            val readOutcome = withContext(Dispatchers.IO) {
                 try {
                     app.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.bufferedReader(StandardCharsets.UTF_8).readText()
+                        LyricsRepository.readAndValidateImportedLrc(stream)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed reading imported .lrc URI: $uri", e)
                     null
                 }
             }
-            if (rawText == null) {
-                _uiState.update {
-                    it.copy(
-                        lyricsLoading = false,
-                        statusBanner = "Gagal membaca file .lrc yang dipilih."
-                    )
+            if (!isActive || _uiState.value.currentTrack?.id != track.id) return@launch
+
+            val validLrc = when (readOutcome) {
+                is LyricsRepository.ImportedLrcReadResult.Valid -> readOutcome.text
+                LyricsRepository.ImportedLrcReadResult.TooLarge -> {
+                    _uiState.update {
+                        it.copy(
+                            lyricsLoading = false,
+                            statusBanner = "File lirik terlalu besar (maks. 512 KB)."
+                        )
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            val validLrc = LyricsRepository.validateImportedLrc(rawText)
-            if (validLrc == null) {
-                _uiState.update {
-                    it.copy(
-                        lyricsLoading = false,
-                        statusBanner = "File yang dipilih bukan file lirik .lrc yang valid."
-                    )
+                LyricsRepository.ImportedLrcReadResult.InvalidFormat -> {
+                    _uiState.update {
+                        it.copy(
+                            lyricsLoading = false,
+                            statusBanner = "File yang dipilih bukan file lirik .lrc yang valid."
+                        )
+                    }
+                    return@launch
                 }
-                return@launch
+                null -> {
+                    _uiState.update {
+                        it.copy(
+                            lyricsLoading = false,
+                            statusBanner = "Gagal membaca file .lrc yang dipilih."
+                        )
+                    }
+                    return@launch
+                }
             }
+
             val data = withContext(Dispatchers.IO) {
                 RomajiConverter.ensureLoaded(app)
                 LyricsRepository.saveCachedLyrics(app, track.id, LyricsSource.SIDECAR_LRC, validLrc)
@@ -836,7 +962,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     translateLang = _uiState.value.translateLang
                 )
             }
-            if (_uiState.value.currentTrack?.id == track.id) {
+            if (_uiState.value.currentTrack?.id == track.id && isActive) {
                 _uiState.update {
                     it.copy(
                         lyrics = data,
@@ -864,37 +990,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // --- Equalizer ---
-    fun setEqEnabled(enabled: Boolean) {
-        EqualizerHelper.setEnabled(enabled)
-        _uiState.update {
-            it.copy(
-                eqAvailable = EqualizerHelper.isAvailable(),
-                eqEnabled = EqualizerHelper.isEnabled(),
-                eqBands = EqualizerHelper.getBands()
+    private fun syncEqualizerUiState(bandsOverride: List<EqBandState>? = null) {
+        _uiState.update { state ->
+            sessionCoordinator.syncEqualizerSnapshot(
+                state = state,
+                available = EqualizerHelper.isAvailable(),
+                enabled = EqualizerHelper.isEnabled(),
+                preset = EqualizerHelper.currentPreset(),
+                bands = bandsOverride ?: EqualizerHelper.getBands()
             )
         }
+    }
+
+    fun setEqEnabled(enabled: Boolean) {
+        EqualizerHelper.setEnabled(enabled)
+        syncEqualizerUiState()
     }
 
     fun applyEqPreset(preset: String) {
         val bands = EqualizerHelper.applyPreset(preset)
-        _uiState.update {
-            it.copy(
-                eqAvailable = EqualizerHelper.isAvailable(),
-                eqPreset = EqualizerHelper.currentPreset(),
-                eqBands = bands
-            )
-        }
+        syncEqualizerUiState(bands)
     }
 
     fun setEqBandLevel(band: Short, levelMb: Short) {
         EqualizerHelper.setBandLevel(band, levelMb)
-        _uiState.update {
-            it.copy(
-                eqAvailable = EqualizerHelper.isAvailable(),
-                eqPreset = EqualizerHelper.currentPreset(),
-                eqBands = EqualizerHelper.getBands()
-            )
-        }
+        syncEqualizerUiState()
     }
 
     override fun onCleared() {
