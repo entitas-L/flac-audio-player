@@ -1,6 +1,7 @@
 package com.example.flacromaji.lyrics
 
 import android.content.Context
+import android.util.Log
 import com.example.flacromaji.model.FlacTrack
 import com.example.flacromaji.model.LyricLine
 import com.example.flacromaji.model.LyricsData
@@ -8,6 +9,7 @@ import com.example.flacromaji.model.LyricsSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -16,27 +18,66 @@ import java.security.MessageDigest
 
 object LyricsRepository {
 
+    private const val TAG = "LyricsRepository"
+    private const val MAX_IMPORTED_LRC_BYTES = 512 * 1024
+    private const val DEFAULT_MAX_CACHE_FILES = 150
+    private const val DEFAULT_MAX_CACHE_BYTES = 5L * 1024L * 1024L
+
     private val LRC_TIME_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
     private val LRC_META_REGEX = Regex("""^\[(ti|ar|al|au|by|length|offset|re|ve):(.*)]$""", RegexOption.IGNORE_CASE)
 
     private data class ParsedLine(val timeMs: Long?, val text: String)
 
+    data class FetchResult(
+        val found: Boolean,
+        val data: LyricsData,
+        val errorMessage: String = ""
+    )
+
+    private sealed class HttpResult {
+        data class Ok(val body: String) : HttpResult()
+        data class HttpError(val code: Int) : HttpResult()
+        data class NetworkError(val message: String) : HttpResult()
+    }
+
+    private sealed class LrclibLookup {
+        data class Found(val text: String) : LrclibLookup()
+        data object NotFound : LrclibLookup()
+        data class Failed(val userMessage: String) : LrclibLookup()
+    }
+
     private fun cacheDir(context: Context): File {
         return File(context.filesDir, "lyrics_cache").apply { mkdirs() }
     }
 
-    private fun lyricsFile(context: Context, trackId: String): File {
-        return File(cacheDir(context), "${trackId}_lyrics.json")
+    private fun lyricsFile(cacheDir: File, trackId: String): File {
+        return File(cacheDir, "${trackId}_lyrics.json")
     }
 
-    private fun translationFile(context: Context, trackId: String, lang: String, rawText: String): File {
+    private fun translationFile(cacheDir: File, trackId: String, lang: String, rawText: String): File {
         val hash = sha1Short(rawText)
-        return File(cacheDir(context), "${trackId}_tr_${lang}_$hash.json")
+        return File(cacheDir, "${trackId}_tr_${lang}_$hash.json")
     }
 
     private fun sha1Short(text: String): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(StandardCharsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    fun validateImportedLrc(rawText: String): String? {
+        if (rawText.toByteArray(StandardCharsets.UTF_8).size > MAX_IMPORTED_LRC_BYTES) {
+            return null
+        }
+        val normalized = rawText
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .trim()
+        if (normalized.isEmpty()) return null
+        for (ch in normalized) {
+            if (ch == '\u0000') return null
+            if (ch.code < 0x20 && ch != '\n' && ch != '\t') return null
+        }
+        return normalized
     }
 
     fun parseLrcOrPlain(rawText: String): Pair<Boolean, List<Pair<Long?, String>>> {
@@ -98,13 +139,17 @@ object LyricsRepository {
             val candidate = listOf(File(parent, "$base.lrc"), File(parent, "$base.LRC"))
                 .firstOrNull { it.isFile && it.canRead() }
             candidate?.readText(StandardCharsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() }
-        } catch (_: Exception) {
+        } catch (e: SecurityException) {
+            Log.d(TAG, "Scoped Storage denied sidecar .lrc read for ${track.fileName}", e)
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed reading sidecar .lrc for ${track.fileName}", e)
             null
         }
     }
 
-    private fun loadCachedLyrics(context: Context, trackId: String): Pair<LyricsSource, String>? {
-        val file = lyricsFile(context, trackId)
+    private fun loadCachedLyricsInDir(cacheDir: File, trackId: String): Pair<LyricsSource, String>? {
+        val file = lyricsFile(cacheDir, trackId)
         if (!file.isFile) return null
         return try {
             val obj = JSONObject(file.readText(StandardCharsets.UTF_8))
@@ -112,26 +157,39 @@ object LyricsRepository {
             val raw = obj.optString("raw", "")
             val src = LyricsSource.entries.firstOrNull { it.name == srcName } ?: LyricsSource.MANUAL
             if (raw.isNotBlank()) src to raw else null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed parsing cached lyrics for $trackId", e)
             null
         }
     }
 
     fun saveCachedLyrics(context: Context, trackId: String, source: LyricsSource, rawText: String) {
-        try {
-            val obj = JSONObject().apply {
-                put("source", source.name)
-                put("raw", rawText)
-            }
-            lyricsFile(context, trackId).writeText(obj.toString(), StandardCharsets.UTF_8)
-        } catch (_: Exception) {
+        saveCachedLyricsInDir(cacheDir(context), trackId, source, rawText)
+    }
+
+    internal fun saveCachedLyricsInDir(
+        cacheDir: File,
+        trackId: String,
+        source: LyricsSource,
+        rawText: String
+    ) {
+        val obj = JSONObject().apply {
+            put("source", source.name)
+            put("raw", rawText)
         }
+        writeFileAtomically(lyricsFile(cacheDir, trackId), obj.toString())
+        pruneLyricsCache(cacheDir)
     }
 
     fun clearCachedLyrics(context: Context, trackId: String) {
+        clearCachedLyricsInDir(cacheDir(context), trackId)
+    }
+
+    internal fun clearCachedLyricsInDir(cacheDir: File, trackId: String) {
         try {
-            lyricsFile(context, trackId).delete()
-        } catch (_: Exception) {
+            lyricsFile(cacheDir, trackId).delete()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed deleting cached lyrics for $trackId", e)
         }
     }
 
@@ -141,7 +199,23 @@ object LyricsRepository {
         autoFetchOnline: Boolean,
         translateLang: String
     ): LyricsData {
-        val cached = loadCachedLyrics(context, track.id)
+        return resolveLyricsInDir(
+            cacheDir = cacheDir(context),
+            track = track,
+            autoFetchOnline = autoFetchOnline,
+            translateLang = translateLang,
+            convertLine = { line -> RomajiConverter.convertLine(context, line) }
+        )
+    }
+
+    internal fun resolveLyricsInDir(
+        cacheDir: File,
+        track: FlacTrack,
+        autoFetchOnline: Boolean,
+        translateLang: String,
+        convertLine: (String) -> RomajiConverter.ConvertedLine
+    ): LyricsData {
+        val cached = loadCachedLyricsInDir(cacheDir, track.id)
         val embedded = track.embeddedLyrics.trim()
         val (embSynced, _) = if (embedded.isNotEmpty()) parseLrcOrPlain(embedded) else false to emptyList()
         val sidecar = readSidecarLrc(track)
@@ -152,6 +226,9 @@ object LyricsRepository {
 
         if (cached != null && cached.first == LyricsSource.MANUAL) {
             chosenSource = LyricsSource.MANUAL
+            chosenRaw = cached.second
+        } else if (cached != null && cached.first == LyricsSource.SIDECAR_LRC) {
+            chosenSource = LyricsSource.SIDECAR_LRC
             chosenRaw = cached.second
         } else if (cached != null && cached.first == LyricsSource.LRCLIB) {
             val (lrcSynced, _) = parseLrcOrPlain(cached.second)
@@ -179,11 +256,11 @@ object LyricsRepository {
         }
 
         if (chosenRaw.isEmpty() && autoFetchOnline) {
-            val fetched = fetchFromLrclib(track)
-            if (fetched != null) {
+            val lookup = fetchFromLrclib(track)
+            if (lookup is LrclibLookup.Found) {
                 chosenSource = LyricsSource.LRCLIB
-                chosenRaw = fetched
-                saveCachedLyrics(context, track.id, LyricsSource.LRCLIB, fetched)
+                chosenRaw = lookup.text
+                saveCachedLyricsInDir(cacheDir, track.id, LyricsSource.LRCLIB, lookup.text)
             }
         }
 
@@ -191,16 +268,33 @@ object LyricsRepository {
             return LyricsData(source = LyricsSource.NONE)
         }
 
-        return buildLyricsData(context, track.id, chosenSource, chosenRaw, translateLang)
+        return buildLyricsDataInDir(cacheDir, track.id, chosenSource, chosenRaw, translateLang, convertLine)
     }
 
-    fun forceFetchOnline(context: Context, track: FlacTrack, translateLang: String): Pair<Boolean, LyricsData> {
-        val fetched = fetchFromLrclib(track)
-        if (fetched != null) {
-            saveCachedLyrics(context, track.id, LyricsSource.LRCLIB, fetched)
-            return true to buildLyricsData(context, track.id, LyricsSource.LRCLIB, fetched, translateLang)
+    fun forceFetchOnline(context: Context, track: FlacTrack, translateLang: String): FetchResult {
+        return when (val lookup = fetchFromLrclib(track)) {
+            is LrclibLookup.Found -> {
+                saveCachedLyrics(context, track.id, LyricsSource.LRCLIB, lookup.text)
+                FetchResult(
+                    found = true,
+                    data = buildLyricsData(context, track.id, LyricsSource.LRCLIB, lookup.text, translateLang)
+                )
+            }
+            is LrclibLookup.NotFound -> {
+                FetchResult(
+                    found = false,
+                    data = resolveLyrics(context, track, autoFetchOnline = false, translateLang = translateLang),
+                    errorMessage = "Lirik tidak ditemukan di LRCLIB."
+                )
+            }
+            is LrclibLookup.Failed -> {
+                FetchResult(
+                    found = false,
+                    data = resolveLyrics(context, track, autoFetchOnline = false, translateLang = translateLang),
+                    errorMessage = lookup.userMessage
+                )
+            }
         }
-        return false to resolveLyrics(context, track, autoFetchOnline = false, translateLang = translateLang)
     }
 
     fun buildLyricsData(
@@ -210,13 +304,31 @@ object LyricsRepository {
         rawText: String,
         translateLang: String
     ): LyricsData {
+        return buildLyricsDataInDir(
+            cacheDir = cacheDir(context),
+            trackId = trackId,
+            source = source,
+            rawText = rawText,
+            translateLang = translateLang,
+            convertLine = { line -> RomajiConverter.convertLine(context, line) }
+        )
+    }
+
+    internal fun buildLyricsDataInDir(
+        cacheDir: File,
+        trackId: String?,
+        source: LyricsSource,
+        rawText: String,
+        translateLang: String,
+        convertLine: (String) -> RomajiConverter.ConvertedLine
+    ): LyricsData {
         val (synced, entries) = parseLrcOrPlain(rawText)
         var translations: List<String>? = null
         var translationError = ""
 
         val lang = translateLang.trim().lowercase()
         if ((lang == "id" || lang == "en") && entries.isNotEmpty()) {
-            val cachedTr = trackId?.let { loadCachedTranslation(context, it, lang, rawText) }
+            val cachedTr = trackId?.let { loadCachedTranslationInDir(cacheDir, it, lang, rawText) }
             if (cachedTr != null) {
                 translations = cachedTr
             } else {
@@ -225,19 +337,20 @@ object LyricsRepository {
                     if (tr.any { it.isNotBlank() }) {
                         translations = tr
                         if (trackId != null) {
-                            saveCachedTranslation(context, trackId, lang, rawText, tr)
+                            saveCachedTranslationInDir(cacheDir, trackId, lang, rawText, tr)
                         }
                     } else {
                         translationError = "Terjemahan arti tidak tersedia saat ini."
                     }
                 } catch (e: Exception) {
+                    Log.w(TAG, "Translation failed for track=$trackId lang=$lang", e)
                     translationError = "Gagal menerjemahkan arti (${e.message ?: "offline"})."
                 }
             }
         }
 
         val lines = entries.mapIndexed { idx, (timeMs, text) ->
-            val conv = RomajiConverter.convertLine(context, text)
+            val conv = convertLine(text)
             LyricLine(
                 index = idx,
                 timeMs = timeMs,
@@ -260,51 +373,127 @@ object LyricsRepository {
         )
     }
 
-    private fun loadCachedTranslation(context: Context, trackId: String, lang: String, rawText: String): List<String>? {
-        val file = translationFile(context, trackId, lang, rawText)
+    private fun loadCachedTranslationInDir(
+        cacheDir: File,
+        trackId: String,
+        lang: String,
+        rawText: String
+    ): List<String>? {
+        val file = translationFile(cacheDir, trackId, lang, rawText)
         if (!file.isFile) return null
         return try {
             val arr = JSONArray(file.readText(StandardCharsets.UTF_8))
             (0 until arr.length()).map { arr.optString(it, "") }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed parsing cached translation for $trackId ($lang)", e)
             null
         }
     }
 
-    private fun saveCachedTranslation(
-        context: Context,
+    private fun saveCachedTranslationInDir(
+        cacheDir: File,
         trackId: String,
         lang: String,
         rawText: String,
         items: List<String>
     ) {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        writeFileAtomically(translationFile(cacheDir, trackId, lang, rawText), arr.toString())
+        pruneLyricsCache(cacheDir)
+    }
+
+    private fun writeFileAtomically(target: File, content: String) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmp = File(parent ?: File("."), "${target.name}.tmp")
         try {
-            val arr = JSONArray()
-            items.forEach { arr.put(it) }
-            translationFile(context, trackId, lang, rawText).writeText(arr.toString(), StandardCharsets.UTF_8)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun httpGet(urlStr: String, timeoutMs: Int = 8000, userAgent: String = "FlacRomajiAndroid/1.0"): String? {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = timeoutMs
-            readTimeout = timeoutMs
-            setRequestProperty("User-Agent", userAgent)
-        }
-        return try {
-            if (conn.responseCode == 200) {
-                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            } else {
-                null
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content, StandardCharsets.UTF_8)
+                tmp.delete()
             }
-        } finally {
-            conn.disconnect()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed writing cache file ${target.name}", e)
+            tmp.delete()
         }
     }
 
-    private fun fetchFromLrclib(track: FlacTrack): String? {
+    internal fun pruneLyricsCache(
+        dir: File,
+        maxFiles: Int = DEFAULT_MAX_CACHE_FILES,
+        maxBytes: Long = DEFAULT_MAX_CACHE_BYTES
+    ) {
+        if (!dir.isDirectory) return
+        val files = dir.listFiles { file ->
+            file.isFile && !file.name.endsWith(".tmp")
+        }?.toList() ?: return
+
+        if (files.size <= maxFiles && files.sumOf { it.length() } <= maxBytes) return
+
+        var totalFiles = files.size
+        var totalBytes = files.sumOf { it.length() }
+
+        val evictable = files
+            .filterNot { isProtectedLyricsFile(it) }
+            .sortedBy { it.lastModified() }
+
+        for (file in evictable) {
+            if (totalFiles <= maxFiles && totalBytes <= maxBytes) break
+            val size = file.length()
+            if (file.delete()) {
+                totalFiles--
+                totalBytes -= size
+            }
+        }
+    }
+
+    private fun isProtectedLyricsFile(file: File): Boolean {
+        if (!file.name.endsWith("_lyrics.json")) return false
+        return try {
+            val obj = JSONObject(file.readText(StandardCharsets.UTF_8))
+            val source = obj.optString("source", "")
+            source == LyricsSource.MANUAL.name || source == LyricsSource.SIDECAR_LRC.name
+        } catch (e: Exception) {
+            Log.w(TAG, "Corrupt lyrics cache metadata in ${file.name}; allowing eviction", e)
+            false
+        }
+    }
+
+    private fun httpGet(
+        urlStr: String,
+        timeoutMs: Int = 8000,
+        userAgent: String = "FlacRomajiAndroid/1.0"
+    ): HttpResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("User-Agent", userAgent)
+            }
+            val code = conn.responseCode
+            if (code == 200) {
+                HttpResult.Ok(conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() })
+            } else {
+                Log.w(TAG, "HTTP $code from $urlStr")
+                HttpResult.HttpError(code)
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "Network error requesting $urlStr: ${e.message}")
+            HttpResult.NetworkError(e.message ?: "offline")
+        } catch (e: Exception) {
+            Log.w(TAG, "Unexpected error requesting $urlStr", e)
+            HttpResult.NetworkError(e.message ?: "error")
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun fetchFromLrclib(track: FlacTrack): LrclibLookup {
         val cleanTitle = track.title.replace(Regex("""\s*\(Cover\)\s*$""", RegexOption.IGNORE_CASE), "").trim()
         val titleParam = URLEncoder.encode(cleanTitle.ifEmpty { track.title }, "UTF-8")
         val artistParam = URLEncoder.encode(track.artist, "UTF-8")
@@ -316,44 +505,72 @@ object LyricsRepository {
             sb.append("&duration=").append((track.durationMs / 1000L).toInt())
         }
 
-        try {
-            val json = httpGet(sb.toString())
-            if (!json.isNullOrBlank()) {
-                val obj = JSONObject(json)
-                val synced = obj.optString("syncedLyrics", "").trim()
-                if (synced.isNotEmpty()) return synced
-                val plain = obj.optString("plainLyrics", "").trim()
-                if (plain.isNotEmpty()) return plain
+        var lastNetworkError: String? = null
+        var lastServerErrorCode: Int? = null
+
+        when (val getRes = httpGet(sb.toString())) {
+            is HttpResult.Ok -> {
+                try {
+                    val obj = JSONObject(getRes.body)
+                    val synced = obj.optString("syncedLyrics", "").trim()
+                    if (synced.isNotEmpty()) return LrclibLookup.Found(synced)
+                    val plain = obj.optString("plainLyrics", "").trim()
+                    if (plain.isNotEmpty()) return LrclibLookup.Found(plain)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Invalid JSON from LRCLIB /api/get", e)
+                }
             }
-        } catch (_: Exception) {
+            is HttpResult.HttpError -> if (getRes.code != 404) lastServerErrorCode = getRes.code
+            is HttpResult.NetworkError -> lastNetworkError = getRes.message
         }
 
-        return try {
-            val query = URLEncoder.encode("${track.artist} ${cleanTitle.ifEmpty { track.title }}".trim(), "UTF-8")
-            val json = httpGet("https://lrclib.net/api/search?q=$query") ?: return null
-            val arr = JSONArray(json)
-            var bestText: String? = null
-            var bestScore = -1
-            val durSec = track.durationMs / 1000.0
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val synced = item.optString("syncedLyrics", "").trim()
-                val plain = item.optString("plainLyrics", "").trim()
-                if (synced.isEmpty() && plain.isEmpty()) continue
-                var score = if (synced.isNotEmpty()) 10 else 5
-                val itemDur = item.optDouble("duration", 0.0)
-                if (durSec > 0 && itemDur > 0) {
-                    val diff = kotlin.math.abs(itemDur - durSec)
-                    if (diff < 3.0) score += 5 else if (diff < 10.0) score += 2
-                }
-                if (score > bestScore) {
-                    bestScore = score
-                    bestText = synced.ifEmpty { plain }
+        val query = URLEncoder.encode("${track.artist} ${cleanTitle.ifEmpty { track.title }}".trim(), "UTF-8")
+        return when (val searchRes = httpGet("https://lrclib.net/api/search?q=$query")) {
+            is HttpResult.Ok -> {
+                try {
+                    val arr = JSONArray(searchRes.body)
+                    var bestText: String? = null
+                    var bestScore = -1
+                    val durSec = track.durationMs / 1000.0
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val synced = item.optString("syncedLyrics", "").trim()
+                        val plain = item.optString("plainLyrics", "").trim()
+                        if (synced.isEmpty() && plain.isEmpty()) continue
+                        var score = if (synced.isNotEmpty()) 10 else 5
+                        val itemDur = item.optDouble("duration", 0.0)
+                        if (durSec > 0 && itemDur > 0) {
+                            val diff = kotlin.math.abs(itemDur - durSec)
+                            if (diff < 3.0) score += 5 else if (diff < 10.0) score += 2
+                        }
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestText = synced.ifEmpty { plain }
+                        }
+                    }
+                    if (bestText != null) LrclibLookup.Found(bestText) else LrclibLookup.NotFound
+                } catch (e: Exception) {
+                    Log.w(TAG, "Invalid JSON from LRCLIB /api/search", e)
+                    LrclibLookup.Failed("Respons LRCLIB tidak valid.")
                 }
             }
-            bestText
-        } catch (_: Exception) {
-            null
+            is HttpResult.HttpError -> {
+                val code = searchRes.code
+                if (code == 404) {
+                    LrclibLookup.NotFound
+                } else {
+                    LrclibLookup.Failed("Server LRCLIB bermasalah (HTTP $code).")
+                }
+            }
+            is HttpResult.NetworkError -> {
+                val msg = lastNetworkError ?: searchRes.message
+                if (lastServerErrorCode != null) {
+                    LrclibLookup.Failed("Server LRCLIB bermasalah (HTTP $lastServerErrorCode).")
+                } else {
+                    Log.w(TAG, "LRCLIB unavailable: $msg")
+                    LrclibLookup.Failed("Koneksi internet tidak tersedia atau waktu habis.")
+                }
+            }
         }
     }
 
@@ -381,7 +598,8 @@ object LyricsRepository {
                 for ((origIdx, single) in items) {
                     try {
                         result[origIdx] = translateTextWithFallback(single, targetLang).trim()
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Single-line translation failed at index $origIdx", e)
                     }
                 }
             }
@@ -402,33 +620,38 @@ object LyricsRepository {
 
     private fun translateTextWithFallback(text: String, targetLang: String): String {
         val encoded = URLEncoder.encode(text, "UTF-8")
-        try {
-            val c5Url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=$targetLang&q=$encoded"
-            val body = httpGet(c5Url, timeoutMs = 9000, userAgent = "Mozilla/5.0")
-            if (!body.isNullOrBlank()) {
-                val arr = JSONArray(body)
-                if (arr.length() > 0) {
-                    val first = arr.opt(0)
-                    if (first is String && first.isNotBlank()) return first
-                    if (first is JSONArray) {
-                        val sb = StringBuilder()
-                        for (i in 0 until arr.length()) {
-                            sb.append(arr.optJSONArray(i)?.optString(0).orEmpty())
+        when (val c5 = httpGet("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=$targetLang&q=$encoded", timeoutMs = 9000, userAgent = "Mozilla/5.0")) {
+            is HttpResult.Ok -> {
+                try {
+                    val arr = JSONArray(c5.body)
+                    if (arr.length() > 0) {
+                        val first = arr.opt(0)
+                        if (first is String && first.isNotBlank()) return first
+                        if (first is JSONArray) {
+                            val sb = StringBuilder()
+                            for (i in 0 until arr.length()) {
+                                sb.append(arr.optJSONArray(i)?.optString(0).orEmpty())
+                            }
+                            if (sb.isNotBlank()) return sb.toString()
                         }
-                        if (sb.isNotBlank()) return sb.toString()
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unexpected JSON from primary translation endpoint", e)
                 }
             }
-        } catch (_: Exception) {
+            is HttpResult.HttpError -> Log.w(TAG, "Primary translation endpoint returned HTTP ${c5.code}")
+            is HttpResult.NetworkError -> Log.w(TAG, "Primary translation endpoint failed: ${c5.message}")
         }
 
-        val mmUrl = "https://api.mymemory.translated.net/get?q=$encoded&langpair=ja|$targetLang"
-        val body = httpGet(mmUrl, timeoutMs = 9000, userAgent = "Mozilla/5.0")
-        if (!body.isNullOrBlank()) {
-            val obj = JSONObject(body)
-            val tr = obj.optJSONObject("responseData")?.optString("translatedText", "").orEmpty()
-            if (tr.isNotBlank()) return tr
+        when (val mm = httpGet("https://api.mymemory.translated.net/get?q=$encoded&langpair=ja|$targetLang", timeoutMs = 9000, userAgent = "Mozilla/5.0")) {
+            is HttpResult.Ok -> {
+                val obj = JSONObject(mm.body)
+                val tr = obj.optJSONObject("responseData")?.optString("translatedText", "").orEmpty()
+                if (tr.isNotBlank()) return tr
+            }
+            is HttpResult.HttpError -> throw IllegalStateException("HTTP ${mm.code}")
+            is HttpResult.NetworkError -> throw IllegalStateException(mm.message)
         }
-        throw IllegalStateException("Translation endpoints unavailable")
+        throw IllegalStateException("offline")
     }
 }

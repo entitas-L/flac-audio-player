@@ -1,6 +1,7 @@
 package com.example.flacromaji.lyrics
 
 import android.content.Context
+import android.util.Log
 import com.example.flacromaji.model.LyricSegment
 import java.io.BufferedReader
 import java.io.InputStream
@@ -13,6 +14,7 @@ import java.nio.charset.StandardCharsets
  */
 object RomajiConverter {
 
+    private const val TAG = "RomajiConverter"
     internal const val DICT_ASSET_NAME = "jp_dict.tsv"
 
     private data class DictEntry(
@@ -36,9 +38,57 @@ object RomajiConverter {
         val isJapanese: Boolean
     )
 
-    @Volatile
-    private var dict: HashMap<String, DictEntry>? = null
-    private val loadLock = Any()
+    internal class DictionaryStore {
+        @Volatile
+        private var dict: HashMap<String, DictEntry>? = null
+        private val loadLock = Any()
+
+        fun isReady(): Boolean = dict != null
+
+        fun ensureLoadedFromStream(openAsset: (String) -> InputStream) {
+            if (dict != null) return
+            synchronized(loadLock) {
+                if (dict != null) return
+                val map = HashMap<String, DictEntry>(380_000)
+                var loaded = false
+                try {
+                    openAsset(DICT_ASSET_NAME).use { raw ->
+                        BufferedReader(InputStreamReader(raw, StandardCharsets.UTF_8), 32 * 1024).use { reader ->
+                            var line: String?
+                            while (reader.readLine().also { line = it } != null) {
+                                val row = line ?: continue
+                                val t1 = row.indexOf('\t')
+                                if (t1 <= 0) continue
+                                val t2 = row.indexOf('\t', t1 + 1)
+                                if (t2 <= t1) continue
+                                val t3 = row.indexOf('\t', t2 + 1)
+                                if (t3 <= t2) continue
+                                val surf = row.substring(0, t1)
+                                val read = row.substring(t1 + 1, t2)
+                                val cost = row.substring(t2 + 1, t3).toIntOrNull() ?: 6000
+                                val pos = row.substring(t3 + 1)
+                                map[surf] = DictEntry(read, cost, pos)
+                            }
+                            loaded = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed loading Japanese dictionary asset", e)
+                }
+                if (loaded && map.isNotEmpty()) {
+                    dict = map
+                } else if (loaded) {
+                    Log.w(TAG, "Japanese dictionary asset was empty; leaving dictionary unready")
+                }
+            }
+        }
+
+        fun convertLoadedLine(line: String): ConvertedLine {
+            return convertLineWithDictionary(line, dict ?: emptyMap())
+        }
+    }
+
+    private val defaultStore = DictionaryStore()
 
     private val OPEN_PUNCT = setOf('(', '[', '"', '\'', '「', '『', '（', '【')
     private val CLOSE_PUNCT = setOf(',', '.', '!', '?', ':', ';', ')', ']', '}', '\'', '"', '、', '。', '，', '．', '！', '？', '：', '；', '」', '』', '）', '】', '~', '〜')
@@ -109,41 +159,14 @@ object RomajiConverter {
         'ヴ' to "vu", 'ヵ' to "ka", 'ヶ' to "ke"
     )
 
-    fun isReady(): Boolean = dict != null
+    fun isReady(): Boolean = defaultStore.isReady()
 
     fun ensureLoaded(context: Context) {
         ensureLoadedFromStream { assetName -> context.assets.open(assetName) }
     }
 
     internal fun ensureLoadedFromStream(openAsset: (String) -> InputStream) {
-        if (dict != null) return
-        synchronized(loadLock) {
-            if (dict != null) return
-            val map = HashMap<String, DictEntry>(380_000)
-            try {
-                openAsset(DICT_ASSET_NAME).use { raw ->
-                    BufferedReader(InputStreamReader(raw, StandardCharsets.UTF_8), 32 * 1024).use { reader ->
-                        var line: String?
-                        while (reader.readLine().also { line = it } != null) {
-                            val row = line ?: continue
-                            val t1 = row.indexOf('\t')
-                            if (t1 <= 0) continue
-                            val t2 = row.indexOf('\t', t1 + 1)
-                            if (t2 <= t1) continue
-                            val t3 = row.indexOf('\t', t2 + 1)
-                            if (t3 <= t2) continue
-                            val surf = row.substring(0, t1)
-                            val read = row.substring(t1 + 1, t2)
-                            val cost = row.substring(t2 + 1, t3).toIntOrNull() ?: 6000
-                            val pos = row.substring(t3 + 1)
-                            map[surf] = DictEntry(read, cost, pos)
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-            dict = map
-        }
+        defaultStore.ensureLoadedFromStream(openAsset)
     }
 
     fun hasJapanese(text: String): Boolean {
@@ -360,6 +383,13 @@ object RomajiConverter {
     }
 
     internal fun convertLoadedLine(line: String): ConvertedLine {
+        return defaultStore.convertLoadedLine(line)
+    }
+
+    private fun convertLineWithDictionary(
+        line: String,
+        dictionary: Map<String, DictEntry>
+    ): ConvertedLine {
         val stripped = line.trim()
         if (stripped.isEmpty()) {
             return ConvertedLine(line, "", "", emptyList(), isJapanese = false)
@@ -374,7 +404,6 @@ object RomajiConverter {
             )
         }
 
-        val dictionary = dict ?: emptyMap()
         val rawTokens = segmentDp(stripped, dictionary)
 
         val segments = mutableListOf<LyricSegment>()
