@@ -69,6 +69,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -85,6 +89,9 @@ dependencies {
     implementation(libs.androidx.media3.session)
 
     implementation(libs.androidx.palette.ktx)
+    implementation(libs.androidx.collection.ktx)
 
     testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.json)
 }

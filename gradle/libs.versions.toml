@@ -6,7 +6,10 @@ activityCompose = "1.9.3"
 lifecycleViewmodelCompose = "2.8.3"
 media3 = "1.4.1"
 paletteKtx = "1.0.0"
+collectionKtx = "1.4.4"
 junit = "4.13.2"
+coroutinesTest = "1.9.0"
+json = "20240303"
 
 [libraries]
 androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -20,7 +23,10 @@ androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplaye
 androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
 androidx-media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
 androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
+androidx-collection-ktx = { group = "androidx.collection", name = "collection-ktx", version.ref = "collectionKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutinesTest" }
+json = { group = "org.json", name = "json", version.ref = "json" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

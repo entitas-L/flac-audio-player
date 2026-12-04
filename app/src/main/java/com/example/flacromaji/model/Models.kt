@@ -136,6 +136,7 @@ data class PlayerUiState(
     val autoFetchOnline: Boolean = true,
     val translateLang: String = "",
     val dictionaryReady: Boolean = false,
+    val eqAvailable: Boolean = true,
     val eqEnabled: Boolean = false,
     val eqPreset: String = "Flat",
     val eqBands: List<EqBandState> = emptyList(),
