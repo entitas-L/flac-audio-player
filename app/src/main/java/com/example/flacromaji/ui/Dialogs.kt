@@ -29,16 +29,30 @@ fun EqualizerDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Equalizer 5-Band") },
+        title = {
+            val bandCount = state.eqBands.size.takeIf { it > 0 } ?: 5
+            Text("Equalizer $bandCount-Band")
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!state.eqAvailable) {
+                    Text(
+                        text = "Equalizer perangkat tidak tersedia untuk sesi audio ini.",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Aktifkan Equalizer", fontSize = 14.sp)
-                    Switch(checked = state.eqEnabled, onCheckedChange = onToggleEnabled)
+                    Switch(
+                        checked = state.eqEnabled,
+                        onCheckedChange = onToggleEnabled,
+                        enabled = state.eqAvailable
+                    )
                 }
 
                 Row(
@@ -49,6 +63,7 @@ fun EqualizerDialog(
                         FilterChip(
                             selected = state.eqPreset == preset,
                             onClick = { onSelectPreset(preset) },
+                            enabled = state.eqAvailable,
                             label = { Text(preset, fontSize = 12.sp) }
                         )
                     }
@@ -72,7 +87,7 @@ fun EqualizerDialog(
                             value = band.levelMb.toFloat(),
                             onValueChange = { onBandChange(band.index, it.toInt().toShort()) },
                             valueRange = band.minMb.toFloat()..band.maxMb.toFloat(),
-                            enabled = state.eqEnabled
+                            enabled = state.eqAvailable && state.eqEnabled
                         )
                     }
                 }

@@ -152,6 +152,7 @@ fun LyricsScreen(
     onToggleAutoFetch: (Boolean) -> Unit,
     onChangeTranslateLang: (String) -> Unit,
     onFetchOnline: () -> Unit,
+    onImportLrc: () -> Unit,
     onOpenEditLyrics: () -> Unit,
     onSeekToMs: (Long) -> Unit
 ) {
@@ -264,6 +265,12 @@ fun LyricsScreen(
                         onClick = { onToggleAutoFetch(!state.autoFetchOnline) },
                         label = { Text("Auto LRCLIB", fontSize = 12.sp) }
                     )
+                    AssistChip(
+                        onClick = onImportLrc,
+                        enabled = state.currentTrack != null && !state.lyricsLoading,
+                        label = { Text("Impor .lrc", fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                    )
                 }
             }
         }
@@ -304,6 +311,12 @@ fun LyricsScreen(
                             Icon(Icons.Rounded.Public, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text("Cari Lirik Online (LRCLIB)")
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = onImportLrc) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Impor File .lrc")
                         }
                     }
                 }

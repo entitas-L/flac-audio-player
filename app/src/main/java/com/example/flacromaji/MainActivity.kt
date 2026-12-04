@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -53,10 +54,19 @@ class MainActivity : ComponentActivity() {
         if (uri != null) {
             try {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.d("MainActivity", "Persistable URI permission unavailable for $uri: ${e.message}")
             }
             playerViewModel.handlePickedUri(uri, autoPlay = true)
             playerViewModel.switchTab(AppTab.PLAYER)
+        }
+    }
+
+    private val pickLrcLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            playerViewModel.importLrcFromUri(uri)
         }
     }
 
@@ -217,6 +227,7 @@ class MainActivity : ComponentActivity() {
                                 onToggleAutoFetch = { playerViewModel.setAutoFetchOnline(it) },
                                 onChangeTranslateLang = { playerViewModel.setTranslateLang(it) },
                                 onFetchOnline = { playerViewModel.fetchOnlineLyricsNow() },
+                                onImportLrc = { pickLrcLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*")) },
                                 onOpenEditLyrics = { showEditLyricsDialog = true },
                                 onSeekToMs = { playerViewModel.seekTo(it) }
                             )
